@@ -147,4 +147,5 @@ async def main():
         print('ERRORS', [e for e in errors if 'fake worker' not in e and 'ERR_INTERNET_DISCONNECTED' not in e])
         await b.close()
 
-asyncio.run(main())
+if __name__ == '__main__':
+    asyncio.run(main())

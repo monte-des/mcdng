@@ -279,7 +279,15 @@ const App = {
           ? `“${target.name}” on Google Drive does not contain an MCdng project.`
           : 'This project is not on this device yet. Connect to the internet and sign in to Google Drive to open it.');
       }
-      if (remote?.conflict) await this.decide(remote.conflict, null);
+      if (remote?.conflict) {
+        if (await DeviceStore.lost(PROJECT_FILE)) {
+          // The copy here can no longer be read, so there is nothing to choose: Drive's version opens.
+          await Sync.settle('drive', remote.conflict);
+          Toast.show('The copy of this project on this device could not be read, so the version on Google Drive was opened.', { timeout: 8000 });
+        } else {
+          await this.decide(remote.conflict, null);
+        }
+      }
       await this.openProject();
       if (view && view !== this.current) this.go(view);
       Sync.soon(0);

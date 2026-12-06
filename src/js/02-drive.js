@@ -154,7 +154,7 @@ const DriveApi = {
   },
 
   async download(id) {
-    return (await this.request(`${DRIVE_API}/files/${id}?alt=media&supportsAllDrives=true`)).blob();
+    return (await this.request(`${DRIVE_API}/files/${id}?alt=media&supportsAllDrives=true`)).arrayBuffer();
   },
 
   createFolder(name, parent) {
@@ -242,9 +242,31 @@ function mimeFor(name) {
 // The device's copy of Drive projects, in IndexedDB.
 // entries: one per file or folder of a project, keyed [project, path]:
 //   { project, path, dir, id (on Drive, or null before the first sync), md5 (of the version last in step with
-//     Drive), blob (the content, or null while it is only on Drive), dirty (changed here since), rev (counts
-//     changes here), copyOf (Drive id of an unchanged original, so Drive can copy it instead of an upload) }
+//     Drive), data (the content as an ArrayBuffer, or null while it is only on Drive), dirty (changed here since),
+//     rev (counts changes here), copyOf (Drive id of an unchanged original, so Drive can copy it instead of an
+//     upload) }
 // trash: Drive ids of files and folders removed here, to move to Drive's bin.
+//
+// Contents are ArrayBuffers, not Blobs. Safari keeps a Blob stored in IndexedDB as a file of its own, and that
+// file can go missing: reading it then fails with "The object can not be found here" (seen on the owner's iPad,
+// 6 December 2026, which stopped the project from opening). Entries written before keep a `blob`: it is read
+// once and kept as data; when it cannot be read, the file comes again from Drive.
+
+// The content of an entry, or null when there is none here or the copy here was lost.
+async function contentOf(entry) {
+  if (entry.data) return new Uint8Array(entry.data);
+  if (!entry.blob) return null;
+  try {
+    return new Uint8Array(await entry.blob.arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
+function bufferOf(bytes) {
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+}
+
 const Mirror = {
   db: null,
 
@@ -340,40 +362,68 @@ const DeviceStore = {
     return below.map(e => ({ name: e.path.slice(path.length + 1), dir: e.dir })).filter(e => !e.name.includes('/'));
   },
 
-  // The content of a file, from the device or, the first time, from Drive.
-  async blob(path) {
+  // Whether the copy here of a file is lost: stored, but no longer readable.
+  async lost(path) {
+    const entry = await Mirror.get(this.id, path);
+    return Boolean(entry && !entry.dir && (entry.data || entry.blob) && !await contentOf(entry));
+  },
+
+  // The content of a file, from the device or, the first time or when the copy here was lost, from Drive.
+  async bytes(path) {
     const entry = await Mirror.get(this.id, path);
     if (!entry || entry.dir) throw new Error(`${path} is not in the project.`);
-    if (entry.blob) return entry.blob;
+    const kept = await contentOf(entry);
+    if (kept) {
+      // An entry from before keeps its content as data from now on.
+      if (!entry.data) await this.keep(path, entry.rev, bufferOf(kept), false);
+      return kept;
+    }
+    const lost = Boolean(entry.blob);
     const source = entry.id ?? entry.copyOf;
-    let blob;
+    if (!source) {
+      throw new Error(lost
+        ? `${path} could not be read on this device any more. Open the project file again.`
+        : `${path} is not in the project.`);
+    }
+    let data;
     try {
-      blob = await DriveApi.download(source);
+      data = await DriveApi.download(source);
     } catch (err) {
       if (err instanceof OfflineError || err instanceof SignInError) {
-        throw new Error('This file is not on this device yet. Connect to the internet and sign in to Google Drive to download it.');
+        throw new Error(lost
+          ? 'The copy of this file on this device could not be read. Connect to the internet and sign in to Google Drive to download it again.'
+          : 'This file is not on this device yet. Connect to the internet and sign in to Google Drive to download it.');
       }
       throw err;
     }
-    // Kept for next time, unless the entry changed meanwhile.
+    // A lost change here cannot be sent any more: Drive's version takes its place.
+    await this.keep(path, entry.rev, data, lost);
+    return new Uint8Array(data);
+  },
+
+  // Keeps downloaded or converted content, unless the entry changed meanwhile.
+  async keep(path, rev, data, replacesLost) {
     await Mirror.tx(['entries'], 'readwrite', async s => {
       const now = await Mirror.req(s.entries.get([this.id, path]));
-      if (now && !now.blob && now.rev === entry.rev) s.entries.put({ ...now, blob });
+      if (!now || now.rev !== rev || now.data) return;
+      const { blob, ...rest } = now;
+      s.entries.put({ ...rest, data, ...(replacesLost ? { dirty: false } : {}) });
     });
-    return blob;
   },
 
   async readText(path) {
-    return (await this.blob(path)).text();
+    return new TextDecoder().decode(await this.bytes(path));
   },
 
   async readBytes(path) {
-    return new Uint8Array(await (await this.blob(path)).arrayBuffer());
+    return this.bytes(path);
   },
 
   async write(path, data) {
-    const blob = data instanceof Blob ? data : new Blob([data], { type: mimeFor(path) });
-    await this.put(path, { blob, copyOf: null });
+    const bytes = typeof data === 'string' ? new TextEncoder().encode(data)
+      : data instanceof Blob ? new Uint8Array(await data.arrayBuffer())
+        : data instanceof ArrayBuffer ? new Uint8Array(data) : data;
+    await this.put(path, { data: bufferOf(bytes), copyOf: null });
   },
 
   // Records a changed file and the folders above it, then asks for a sync.
@@ -384,13 +434,13 @@ const DeviceStore = {
       for (let i = 1; i < parts.length; i++) {
         const dir = parts.slice(0, i).join('/');
         if (!await Mirror.req(s.entries.get([project, dir]))) {
-          s.entries.put({ project, path: dir, dir: true, id: null, md5: null, blob: null, dirty: false, rev: 0, copyOf: null });
+          s.entries.put({ project, path: dir, dir: true, id: null, md5: null, data: null, dirty: false, rev: 0, copyOf: null });
         }
       }
       const old = await Mirror.req(s.entries.get([project, path]));
       s.entries.put({
         project, path, dir: false, id: old?.id ?? null, md5: old?.md5 ?? null,
-        dirty: true, rev: (old?.rev ?? 0) + 1, ...change,
+        dirty: true, rev: (old?.rev ?? 0) + 1, data: null, ...change,
       });
     });
     Sync.soon();
@@ -401,8 +451,8 @@ const DeviceStore = {
     if (!source || source.dir) throw new Error(`${from} is not in the project.`);
     const target = await Mirror.get(this.id, to);
     // An unchanged file that Drive has, copied to a new place: Drive copies it, nothing is uploaded.
-    if (!target?.id && source.id && !source.dirty) await this.put(to, { blob: source.blob, copyOf: source.id });
-    else await this.put(to, { blob: await this.blob(from), copyOf: null });
+    if (!target?.id && source.id && !source.dirty) await this.put(to, { data: source.data ?? null, copyOf: source.id });
+    else await this.put(to, { data: bufferOf(await this.bytes(from)), copyOf: null });
   },
 
   async copyDir(from, to) {
@@ -479,7 +529,7 @@ const Sync = {
         for (const [path, item] of remote) {
           const entry = local.get(path);
           local.delete(path);
-          const fresh = { project, path, dir: item.dir, id: item.id, md5: item.md5 ?? null, blob: null, dirty: false, rev: 0, copyOf: null };
+          const fresh = { project, path, dir: item.dir, id: item.id, md5: item.md5 ?? null, data: null, dirty: false, rev: 0, copyOf: null };
           if (!entry) s.entries.put(fresh);
           else if (item.dir) s.entries.put({ ...entry, dir: true, id: item.id });
           else if (entry.id === item.id && entry.md5 === item.md5) {
@@ -507,7 +557,7 @@ const Sync = {
         return { changed, conflict: null };
       }
       this.set('conflict');
-      return { changed, conflict: { text: await (await DriveApi.download(conflict.id)).text(), md5: conflict.md5 } };
+      return { changed, conflict: { text: new TextDecoder().decode(await DriveApi.download(conflict.id)), md5: conflict.md5 } };
     }).catch(err => {
       this.fail(err);
       throw err;
@@ -548,12 +598,12 @@ const Sync = {
           let done;
           if (entry.id) {
             if (entry.path === PROJECT_FILE && await this.changedOnDrive(entry)) return;
-            done = await DriveApi.update(entry.id, entry.blob ?? await DeviceStore.blob(entry.path), name);
+            done = await DriveApi.update(entry.id, new Blob([entry.data ?? await DeviceStore.bytes(entry.path)]), name);
           } else {
             const parent = await folder(cut < 0 ? '' : entry.path.slice(0, cut));
             done = entry.copyOf
               ? await DriveApi.copy(entry.copyOf, name, parent)
-              : await DriveApi.create(name, parent, entry.blob);
+              : await DriveApi.create(name, parent, new Blob([entry.data ?? await DeviceStore.bytes(entry.path)]));
           }
           await Mirror.tx(['entries'], 'readwrite', async s => {
             const now = await Mirror.req(s.entries.get([project, entry.path]));
@@ -584,7 +634,7 @@ const Sync = {
     const now = await DriveApi.get(entry.id);
     if (now.md5Checksum === entry.md5) return false;
     this.set('conflict');
-    const text = await (await DriveApi.download(entry.id)).text();
+    const text = new TextDecoder().decode(await DriveApi.download(entry.id));
     queueMicrotask(() => bus.emit('conflict', { text, md5: now.md5Checksum }));
     return true;
   },
@@ -595,7 +645,8 @@ const Sync = {
     await Mirror.tx(['entries'], 'readwrite', async s => {
       const entry = await Mirror.req(s.entries.get([project, PROJECT_FILE]));
       if (keep === 'drive') {
-        s.entries.put({ ...entry, blob: new Blob([remote.text], { type: 'application/json' }), md5: remote.md5, dirty: false, rev: entry.rev + 1 });
+        const { blob, ...rest } = entry;
+        s.entries.put({ ...rest, data: bufferOf(new TextEncoder().encode(remote.text)), md5: remote.md5, dirty: false, rev: entry.rev + 1 });
       } else {
         s.entries.put({ ...entry, md5: remote.md5 });
       }
@@ -610,7 +661,7 @@ const Sync = {
     if (this.downloads) return;
     const project = DeviceStore.id;
     const wanted = (await Mirror.all(project))
-      .filter(e => !e.dir && !e.blob && !e.path.startsWith('backups/'))
+      .filter(e => !e.dir && !e.data && !e.path.startsWith('backups/'))
       .sort((a, b) => Number(!a.path.endsWith('.json')) - Number(!b.path.endsWith('.json')));
     if (!wanted.length) return;
     this.downloads = { done: 0, total: wanted.length };
@@ -618,7 +669,7 @@ const Sync = {
     for (const entry of wanted) {
       if (DeviceStore.id !== project || !navigator.onLine || !Google.token()) break;
       // A file that cannot be downloaded now is tried again when it is opened.
-      await DeviceStore.blob(entry.path).catch(() => {});
+      await DeviceStore.bytes(entry.path).catch(() => {});
       this.downloads.done++;
       bus.emit('sync');
     }
