@@ -15,6 +15,53 @@ if (!Array.prototype.at) {
 }
 globalThis.structuredClone ??= value => JSON.parse(JSON.stringify(value));
 
+// A database in the browser's IndexedDB that opens again by itself. Safari on the iPad closes the connection
+// when the app has been in the background for a while or the iPad slept ("The database connection is closing");
+// the next use then opens a new connection instead of failing.
+class Database {
+  constructor(name, version, upgrade) {
+    Object.assign(this, { name, version, upgrade, opening: null, current: null });
+  }
+
+  open() {
+    this.opening ??= new Promise((resolve, reject) => {
+      const req = indexedDB.open(this.name, this.version);
+      req.onupgradeneeded = () => this.upgrade(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => this.forget(db);
+        db.onversionchange = () => { db.close(); this.forget(db); };
+        this.current = db;
+        resolve(db);
+      };
+      req.onerror = () => { this.opening = null; reject(req.error); };
+    });
+    return this.opening;
+  }
+
+  forget(db) {
+    if (db && this.current !== db) return;
+    this.opening = null;
+    this.current = null;
+  }
+
+  // Calls `start(db)`, which must begin its transaction at once (before any await). When the connection turns
+  // out to be closed, a new one is opened and `start` is called once more.
+  async use(start) {
+    for (let attempt = 0; ; attempt++) {
+      const db = await this.open();
+      try {
+        return await start(db);
+      } catch (err) {
+        const lost = err?.name === 'InvalidStateError' || err?.name === 'UnknownError';
+        if (!lost) throw err;
+        this.forget(db);
+        if (attempt) throw err;
+      }
+    }
+  }
+}
+
 // The first year from 1900 to 2099 in a text, not part of a longer number; '' when there is none.
 function yearIn(text) {
   return /(?:^|\D)((?:19|20)\d{2})(?!\d)/.exec(text ?? '')?.[1] ?? '';

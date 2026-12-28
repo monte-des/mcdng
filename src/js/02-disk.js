@@ -4,24 +4,15 @@
 // The rest of the app only uses Disk, which forwards to the store in use.
 
 const Memory = {
-  db: null,
+  db: new Database('mcdng', 1, db => db.createObjectStore('kv')),
 
-  open() {
-    this.db ??= new Promise((resolve, reject) => {
-      const req = indexedDB.open('mcdng', 1);
-      req.onupgradeneeded = () => req.result.createObjectStore('kv');
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
-    return this.db;
-  },
-
-  async request(mode, action) {
-    const db = await this.open();
-    return new Promise((resolve, reject) => {
+  request(mode, action) {
+    return this.db.use(db => {
       const req = action(db.transaction('kv', mode).objectStore('kv'));
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
+      return new Promise((resolve, reject) => {
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
     });
   },
 

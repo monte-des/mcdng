@@ -268,27 +268,19 @@ function bufferOf(bytes) {
 }
 
 const Mirror = {
-  db: null,
-
-  open() {
-    this.db ??= new Promise((resolve, reject) => {
-      const req = indexedDB.open('mcdng-drive', 1);
-      req.onupgradeneeded = () => {
-        const entries = req.result.createObjectStore('entries', { keyPath: ['project', 'path'] });
-        entries.createIndex('project', 'project');
-        req.result.createObjectStore('trash', { keyPath: ['project', 'id'] });
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
-    return this.db;
-  },
+  db: new Database('mcdng-drive', 1, db => {
+    const entries = db.createObjectStore('entries', { keyPath: ['project', 'path'] });
+    entries.createIndex('project', 'project');
+    db.createObjectStore('trash', { keyPath: ['project', 'id'] });
+  }),
 
   // Runs `work(stores)` in one transaction and resolves with its result once the transaction completes.
-  async tx(names, mode, work) {
-    const db = await this.open();
+  tx(names, mode, work) {
+    return this.db.use(db => this.run(db.transaction(names, mode), names, work));
+  },
+
+  run(tx, names, work) {
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(names, mode);
       const stores = Object.fromEntries(names.map(n => [n, tx.objectStore(n)]));
       let result;
       Promise.resolve(work(stores)).then(value => (result = value), err => {

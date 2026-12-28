@@ -5,32 +5,28 @@
 
 const Inbox = {
   enabled: typeof chrome !== 'undefined' && !!chrome.runtime?.id,
-  db: null,
+  db: new Database('mcdng-inbox', 1, db => db.createObjectStore('items', { keyPath: 'id' })),
 
-  open() {
-    this.db ??= new Promise((resolve, reject) => {
-      const request = indexedDB.open('mcdng-inbox', 1);
-      request.onupgradeneeded = () => request.result.createObjectStore('items', { keyPath: 'id' });
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
-    });
-    return this.db;
-  },
-
-  async count() {
-    const db = await this.open();
-    return new Promise((resolve, reject) => {
+  count() {
+    return this.db.use(db => {
       const request = db.transaction('items').objectStore('items').count();
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
+      return new Promise((resolve, reject) => {
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
     });
   },
 
   // Takes every waiting item out of the inbox in one transaction, so two open MCdng tabs never import the same paper.
-  async claim() {
-    const db = await this.open();
-    return new Promise((resolve, reject) => {
+  claim() {
+    return this.db.use(db => {
       const tx = db.transaction('items', 'readwrite');
+      return this.take(tx);
+    });
+  },
+
+  take(tx) {
+    return new Promise((resolve, reject) => {
       const store = tx.objectStore('items');
       const request = store.getAll();
       request.onsuccess = () => {

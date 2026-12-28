@@ -504,4 +504,4 @@ function folderIcon() {
 App.init();
 
 // For the browser console and the tests: the running app's state.
-globalThis.MCdng = { App, Sync, Saver, Transfer, Zip, commit, get project() { return project; } };
+globalThis.MCdng = { App, Sync, Saver, Transfer, Zip, Memory, Mirror, commit, get project() { return project; } };

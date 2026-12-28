@@ -57,8 +57,10 @@ const Saver = {
   status: 'saved',
   error: null,
   base: null, // folder only: { stamp, text } of project.json as last read or written here
+  edits: 0, // counts changes, so a save only reports "saved" when nothing changed while it was writing
 
   schedule() {
+    this.edits++;
     project.modified = nowISO();
     if (this.status !== 'conflict') this.setStatus('pending');
     clearTimeout(this.timer);
@@ -69,14 +71,20 @@ const Saver = {
     clearTimeout(this.timer);
     if (!project || this.status !== 'pending') return this.queue;
     const json = JSON.stringify(project, null, 1);
+    const edits = this.edits;
+    const write = async () => {
+      await Disk.write(PROJECT_FILE, json);
+      await this.remember(json);
+      if (this.edits === edits) this.setStatus('saved');
+    };
     this.queue = this.queue
       .then(() => this.unchanged())
-      .then(async same => {
-        if (!same) return;
-        await Disk.write(PROJECT_FILE, json);
-        await this.remember(json);
-        this.setStatus('saved');
-      })
+      .then(same => same && write().catch(async () => {
+        // One more try after a moment: a write that failed because the device storage was busy or had just
+        // been closed by the browser usually goes through the second time.
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        await write();
+      }))
       .catch(err => this.setStatus('error', err));
     return this.queue;
   },
